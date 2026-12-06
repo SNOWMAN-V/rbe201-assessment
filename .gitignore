@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*
+*.log
+tracking_assessment_*.csv
+tracking_straight_*.csv
+temperature_points_*.csv
+/dht11_rdk_x5_gpio401_server
+/line_follower.py
+/dht11_rdk_x5_gpio401.c
+/dht11_rdk_x5_test.c
+/line_sensor_test.py
+/moto_test.py
