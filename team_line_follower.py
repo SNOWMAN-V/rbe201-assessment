@@ -31,20 +31,24 @@ JOG_DIRECTIONS = {
 DEFAULT_PWM = 600
 MAX_TEST_PWM = 600
 TURN_PWM_FRACTION = 0.90
+FOLLOW_PWM_FRACTION = 0.95
+MAX_CORRECTION_FRACTION = 0.25
 DEFAULT_JOG_SECONDS = 0.50
 MAX_JOG_SECONDS = 3.0
 DEFAULT_RUN_SECONDS = 30.0
-MAX_RUN_SECONDS = 120.0
+MAX_RUN_SECONDS = 360.0
 SETTLE_SECONDS = 0.20
+STATION_SAMPLE_SECONDS = 10.0
 UNCERTAIN_FRAME_LIMIT = 3
+MARKER_CONFIRM_FRAMES = 3
+MARKER_PROBE_SECONDS = 0.40
 MARKER_CROSS_SECONDS = 0.50
-REVERSE_SECONDS = 0.10
 HEADING_TURN_SECONDS = 0.10
 TURN_PULSE_SECONDS = 0.14
 TURN_SETTLE_SECONDS = 0.08
-TURN_SEARCH_SECONDS = 14.0
-TURN_SCAN_OFFSETS = (1, -1, 20, -20)
-QUICK_LINE_LOSS_SECONDS = 0.60
+TURN_SEARCH_SECONDS = 22.0
+# Each larger sweep starts on the side just reached.
+TURN_SCAN_OFFSETS = (1, -1, -3, 3, 5, -5, -20, 20)
 NEAR_CENTER_ERROR = 1.0
 STOP_PWM = (0, 0, 0, 0)
 TRACKING_FIELDS = (
@@ -129,9 +133,10 @@ def straight_command(pwm, error):
         return "forward", wheel_channels(pwm, pwm)
     side = "left" if error < 0 else "right"
     near_center = abs(error) <= NEAR_CENTER_ERROR
-    reduction = max(1, round(pwm * (0.10 if near_center else 0.25)))
-    channels = tuple(-pwm + reduction if sign > 0 else -pwm for sign in JOG_DIRECTIONS[side])
-    return f"{'small' if near_center else 'edge'}_{side}", channels
+    reduction = max(1, round(pwm * MAX_CORRECTION_FRACTION * abs(error) / SENSOR_WEIGHTS[-1]))
+    left = pwm - reduction if error < 0 else pwm
+    right = pwm - reduction if error > 0 else pwm
+    return f"{'small' if near_center else 'edge'}_{side}", wheel_channels(left, right)
 
 
 class TrackingFrame(NamedTuple):
@@ -150,7 +155,7 @@ class TrackingFrame(NamedTuple):
 class StraightTracker:
     def __init__(self, black_level, pwm):
         self.black = str(black_level)
-        self.pwm = pwm
+        self.pwm = max(1, round(pwm * FOLLOW_PWM_FRACTION))
         self.last_pattern = ""
         self.last_error = 0.0
         self.uncertain = []
@@ -174,9 +179,10 @@ class StraightTracker:
                     return self.stop_frame(pattern, reason)
                 if not self.last_pattern:
                     return self.stop_frame(pattern, "all_black_at_start")
-                self.uncertain.clear()
-                return TrackingFrame(pattern, self.last_pattern, UNCERTAIN_FRAME_LIMIT, "", "new_marker",
-                                     STOP_PWM)
+                if len(self.uncertain) >= MARKER_CONFIRM_FRAMES:
+                    self.uncertain.clear()
+                    return TrackingFrame(pattern, self.last_pattern, MARKER_CONFIRM_FRAMES, "", "new_marker",
+                                         STOP_PWM)
         action, channels = straight_command(self.pwm, self.last_error)
         if self.uncertain:
             action = f"hold_{action}"
@@ -211,7 +217,10 @@ class Assessment:
         self.trace = []
         self.stations = 0
         self.sample_after = 0.0
+        self.sample_deadline = 0.0
+        self.sample_trigger_time = ""
         self.sample_number = None
+        self.sample_attempts = 0
         self.marker_latched = False
         self.marker_clear_since = None
         self.marker_exit_until = 0.0
@@ -221,10 +230,7 @@ class Assessment:
         self.turn_targets = deque()
         self.turn_position = 0
         self.turn_deadline = 0.0
-        self.turn_outward = False
-        self.turn_saw_white = False
-        self.last_reacquired_at = None
-        self.look_beyond_incoming_line = False
+        self.turn_previous_single_black = False
         self.commands = STOP_PWM
 
     def notice(self, message):
@@ -289,7 +295,6 @@ class Assessment:
         self.marker_latched = False
         self.marker_clear_since = None
         self.marker_exit_until = 0.0
-        self.last_reacquired_at = None
         self.began = now
         self.deadline = now + seconds
         self.begin_alignment(now)
@@ -341,10 +346,11 @@ class Assessment:
     def follow(self, now):
         frame = self.tracker.sample(self.pattern)
         if frame.stopped:
-            self.trace.append(frame.row(now - self.began))
             if frame.action == "lost_line":
+                self.trace.append(frame._replace(channels=self.commands).row(now - self.began))
                 self.begin_turn_search(now)
             else:
+                self.trace.append(frame.row(now - self.began))
                 self.finish(frame.action, now)
             return
 
@@ -362,38 +368,69 @@ class Assessment:
                 return
             self.marker_latched = True
             self.marker_exit_until = 0.0
-            self.stations += 1
             if self.temperature is None:
+                self.stations += 1
                 self.traced(now, "marker_seen")
                 self.begin_marker_exit(now)
                 self.leave_marker(now)
                 self.notice(f"Marker {self.stations}: crossing")
                 return
-            self.brake()
-            self.state = "Sampling"
-            self.sample_after = now + SETTLE_SECONDS
-            self.sample_number = None
-            self.traced(now, "marker_brake")
-            self.notice(f"Station {self.stations}: settling")
+            self.state = "Checking marker"
+            self.phase_until = now + MARKER_PROBE_SECONDS
+            self.traced(now, "marker_candidate")
+            self.notice("Checking marker ahead")
+            self.check_marker(now)
             return
         self.trace.append(frame.row(now - self.began))
         self.apply(frame.channels)
 
+    def check_marker(self, now):
+        if self.pattern == self.full_white:
+            self.traced(now, "marker_rejected_turn")
+            self.begin_turn_search(now)
+            return
+        if now < self.phase_until:
+            if self.pattern != self.full_black:
+                self.tracker.sample(self.pattern)
+            self.apply(wheel_channels(self.tracker.pwm, self.tracker.pwm))
+            self.traced(now, "marker_probe")
+            return
+        self.brake()
+        self.stations += 1
+        self.state = "Sampling"
+        self.sample_after = now + SETTLE_SECONDS
+        self.sample_deadline = self.sample_after + STATION_SAMPLE_SECONDS
+        self.sample_trigger_time = self.temperature.timestamp()
+        self.sample_number = None
+        self.sample_attempts = 0
+        self.traced(now, "marker_brake")
+        self.notice(f"Station {self.stations}: settling")
+
     def sample_station(self, now):
         self.traced(now, "sampling")
-        if self.sample_number is None:
-            if now >= self.sample_after and self.temperature.ready(now):
-                self.sample_number = self.temperature.request_station(now)
-                self.notice(f"Station {self.sample_number}: measuring")
-            return
         result = self.temperature.station_result(self.sample_number)
-        if result is None or result["Status"] == "pending":
+        saved = result is not None and result["Status"] == "success"
+        if not saved and now < self.sample_deadline:
+            if now < self.sample_after or (result is not None and result["Status"] == "pending"):
+                return
+            if self.temperature.ready(now):
+                if self.sample_number is not None:
+                    self.traced(now, "station_retry")
+                self.sample_number = self.temperature.request_station(now, self.stations)
+                self.sample_attempts += 1
+                self.notice(f"Measuring station {self.stations} (attempt {self.sample_attempts})")
             return
-        if result["Status"] != "success":
-            self.finish(result["Status"], now)
-            return
+        if not saved:
+            saved = self.temperature.finish_station(
+                self.stations, self.sample_number, self.sample_trigger_time,
+                f"No successful reading within {STATION_SAMPLE_SECONDS:g} seconds.",
+            )
         self.begin_alignment(now)
-        self.notice(f"Station {self.sample_number} saved")
+        if saved:
+            self.notice(f"Station {self.stations} saved")
+        else:
+            self.traced(now, "station_skipped")
+            self.notice(f"Station {self.stations} skipped")
 
     def begin_marker_exit(self, now):
         if not self.marker_exit_until:
@@ -466,30 +503,22 @@ class Assessment:
     def begin_turn_search(self, now):
         self.brake()
         self.turn_deadline = now + TURN_SEARCH_SECONDS
-        first_side = -1 if self.tracker.last_error <= 0 else 1
-        # Offsets count pulses from the heading just after reversing.
-        # Probe each side nearby before sweeping farther on either side.
-        self.turn_targets = deque(first_side * offset for offset in TURN_SCAN_OFFSETS)
+        self.turn_targets = deque(TURN_SCAN_OFFSETS)
         self.turn_position = 0
-        self.look_beyond_incoming_line = (
-            self.last_reacquired_at is not None and now - self.last_reacquired_at < QUICK_LINE_LOSS_SECONDS
-        )
-        self.state = "Preparing reverse"
+        self.turn_previous_single_black = False
+        self.state = "Preparing turn"
         self.phase_until = now + TURN_SETTLE_SECONDS
-        self.notice("Line lost: backing up before turn search")
+        self.traced(now, "turn_search_start")
+        self.notice("Line lost. Sweeping for tape.")
 
     def next_turn_pulse(self, now):
         if self.turn_targets and self.turn_position == self.turn_targets[0]:
             self.turn_targets.popleft()
         if not self.turn_targets:
-            self.turn_targets.append(-self.turn_position)
-        if self.turn_position == 0:
-            # On an immediate retry, look beyond the tape that led back into the same loss.
-            self.turn_saw_white = self.pattern == self.full_white
+            self.finish("turn_exhausted", now)
+            return
         direction = 1 if self.turn_targets[0] > self.turn_position else -1
-        position = self.turn_position + direction
-        self.turn_outward = abs(position) > abs(self.turn_position)
-        self.turn_position = position
+        self.turn_position += direction
         side = "right" if direction > 0 else "left"
         self.state = f"Turning {side}"
         self.phase_until = now + TURN_PULSE_SECONDS
@@ -497,42 +526,26 @@ class Assessment:
         self.traced(now, f"turn_{side}")
 
     def search_turn(self, now):
-        if now >= self.turn_deadline:
+        black_count = self.pattern.count(self.black)
+        single_black = black_count == 1
+        tape_visible = 1 < black_count < len(self.pattern) or (
+            single_black and self.turn_previous_single_black
+        )
+        self.turn_previous_single_black = single_black
+        if tape_visible:
+            self.resume_following()
+            self.follow(now)
+            self.traced(now, "tape_reacquired")
+            self.notice("Tape reacquired")
+        elif now >= self.turn_deadline:
             self.finish("turn_timeout", now)
-            return
-        if self.state in ("Turning left", "Turning right", "Checking turn") and self.pattern == self.full_white:
-            self.turn_saw_white = True
-        error = weighted_error(self.pattern, self.black)
-        can_accept = not self.look_beyond_incoming_line or self.turn_saw_white
-        found = self.turn_outward and can_accept and error is not None and abs(error) <= NEAR_CENTER_ERROR
-
-        if self.state.startswith("Turning ") and found:
-            # Brake as soon as a usable pattern appears, then read it stationary.
-            self.brake()
-            self.state = "Checking turn"
-            self.phase_until = now + TURN_SETTLE_SECONDS
-            self.traced(now, "verify_line_after_turn")
-            return
-        if now < self.phase_until:
+        elif now < self.phase_until:
             self.traced(now, self.state.lower().replace(" ", "_"))
-            return
-        if self.state == "Preparing reverse":
-            self.state = "Backing up"
-            self.phase_until = now + REVERSE_SECONDS
-            self.apply(wheel_channels(-self.pwm, -self.pwm))
-            self.traced(now, "backing_up")
-        elif self.state == "Backing up":
-            self.brake()
-            self.state = "Preparing turn"
-            self.phase_until = now + TURN_SETTLE_SECONDS
         elif self.state.startswith("Turning "):
             self.brake()
             self.state = "Checking turn"
             self.phase_until = now + TURN_SETTLE_SECONDS
-        elif self.state == "Checking turn" and found:
-            self.last_reacquired_at = now
-            self.resume_following()
-            self.notice("Tape reacquired")
+            self.traced(now, "checking_turn")
         else:
             self.next_turn_pulse(now)
 
@@ -558,6 +571,8 @@ class Assessment:
                 self.apply(tuple(sign * self.pwm for sign in JOG_DIRECTIONS[self.manual_action]))
         elif self.state == "Sampling":
             self.sample_station(now)
+        elif self.state == "Checking marker":
+            self.check_marker(now)
         elif self.state == "Leaving marker":
             self.leave_marker(now)
         elif self.state in ("Aligning", "Adjusting heading", "Settling heading"):
@@ -581,7 +596,8 @@ class Assessment:
         })
         if self.terminal.keyboard:
             remaining = max(0, self.deadline - now) if self.state != "Idle" else None
-            self.terminal.draw(self.state, self.pattern, self.pwm, self.duration, remaining, self.stations,
+            drive_pwm = self.tracker.pwm if self.state in ("Following", "Checking marker") else self.pwm
+            self.terminal.draw(self.state, self.pattern, drive_pwm, self.duration, remaining, self.stations,
                                self.turn_pwm)
 
     def loop(self):
@@ -608,9 +624,10 @@ class Assessment:
 
 def run_assessment(sensor_order, black_level, pwm, duration, port, turn_pwm=None, *, skip_sampling=False):
     temperature = None if skip_sampling else AssessmentTemperature()
+    request_temperature_check = temperature.request_manual_check if temperature is not None else None
     controller = None
     try:
-        with open_telemetry(port) as telemetry, FieldTerminal() as terminal:
+        with open_telemetry(port, request_temperature_check) as telemetry, FieldTerminal() as terminal:
             try:
                 with assessment_hardware() as motor:
                     controller = Assessment(motor, terminal, telemetry, temperature, sensor_order, black_level, pwm,

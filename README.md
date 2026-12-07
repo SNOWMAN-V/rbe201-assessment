@@ -1,6 +1,6 @@
 # RBE201 小车试车说明
 
-今晚先测 **一次回车能否跑完一圈**。启动时加 `--skip-sampling`，小车会连续通过横标，留一份循迹记录供复盘。新版丢线后短退并原地找线，单次找线最多 **14 秒**，找到线就接回循迹。
+今晚先测 **一次回车能否跑完一圈**。启动时加 `--skip-sampling`，小车会连续通过横标，留一份循迹记录供复盘。丢线后，小车先停车，再从右侧开始，按左右各 **1、3、5、20 步**分档原地扫线。每步转 0.14 秒，再停稳 0.08 秒。扫线时，一帧有两颗或三颗探头见黑就恢复循迹。只见一颗读黑时，连续两帧见黑才恢复。扫完两侧或到 **22 秒**就停车。
 
 ## 把程序复制到 RDK
 
@@ -29,12 +29,12 @@ python3 -c 'import serial; import Hobot.GPIO'
 
 ```bash
 cd ~/rbe201-assessment
-sudo python3 team_line_follower.py Assessment --pwm 600 --turn-pwm 540 --duration 120 --skip-sampling
+sudo python3 team_line_follower.py Assessment --pwm 600 --turn-pwm 540 --duration 360 --skip-sampling
 ```
 
 1. **架空验停车。** 看到 `Idle` 后轻点一次 `W`。轮子应转约半秒并停稳。若轮子持续转，切断驱动板供电。
 2. **放到起点。** 车头对准普通黑线。探头从左到右是 `X1` 到 `X4`，`0` 表示黑色。起点优先摆到 `1001`，宽线上的 `0001` 和 `1000` 也可以起跑。
-3. **按一次回车。** 跟着看它通过横标、转弯，到了终点就按**空格**。`120` 秒是整趟运行上限，包含找线时间。
+3. **按一次回车。** 跟着看它通过横标、转弯，到了终点就按**空格**。`360` 秒是整趟运行上限，包含找线时间。
 
 | 按键 | 动作 |
 | --- | --- |
@@ -45,21 +45,25 @@ sudo python3 team_line_follower.py Assessment --pwm 600 --turn-pwm 540 --duratio
 | `Z` / `C` | 原地左转 / 右转点动 |
 | `Q` | 停车并退出 |
 
-如果要先复测上次卡住的约 30° 斜弯，把车放到弯前一小段黑线上，将命令里的 `--duration 120` 改成 `--duration 25`。过弯并沿下一段走稳后按空格。上一轮单次启动识别了 14 次横标，在约 85 秒时于这个弯找线超时。**14 秒版本已通过模拟，斜弯和整圈有待实车复测。**
+如果要单独复测约 30° 斜弯，把车放到弯前一小段黑线上，将命令里的 `--duration 360` 改成 `--duration 25`。过弯并沿下一段走稳后按空格。
 
 ## 看数据和查停车原因
 
 想看电脑小窗时，保持带 `-L` 的 SSH 窗口打开。在电脑另开 PowerShell，从仓库目录运行 `python .\team_assessment_monitor.py`。控制按键在 SSH 的 Assessment 界面操作。
 
-结束时把终端最后一条提示、停车位置和 RDK 程序目录里的 `tracking_assessment_<run_id>.csv` 一起发给组里。`Stopped (operator)` 表示按空格停车，`Stopped (turn_timeout)` 表示约 14 秒内没有重新确认黑线，`Stopped (time_limit)` 表示整趟时限用完。
+启动带温湿度采样的 Assessment 后，小窗的 **测一次温湿度** 会发起一次读数，并在按钮旁显示结果。横标采样进行时，手动读数会等待传感器空闲。
+
+结束时把终端最后一条提示、停车位置和 RDK 程序目录里的 `tracking_assessment_<run_id>.csv` 一起发给组里。`Stopped (operator)` 表示按空格停车，`Stopped (turn_exhausted)` 表示左右扫完仍未找回黑线，`Stopped (turn_timeout)` 表示找线已到 22 秒，`Stopped (time_limit)` 表示整趟时限用完。
 
 ## 恢复温湿度采样
 
 温湿度模块接好后，把课程资料里的 `dht11_rdk_x5_gpio401.c` 复制到 RDK 的程序目录，再编译并启动采样版。看到 `Station N saved` 时，该点的温湿度已写入 `temperature_points_<run_id>.csv`。
 
+连续三帧全黑后，小车会继续直行约 0.4 秒确认横标。期间读到一帧全白就进入找弯流程。确认期间一直有探头看到黑线时，小车会在这段直行结束后停车采样。停稳后，每个横标最多有 10 秒的采样时间，按 3 秒间隔重试，首次成功后继续循迹。到时仍未取得有效读数会显示 `Station N skipped`，CSV 保留这个点的失败记录。每个横标的多次读数沿用同一个点号。
+
 ```bash
 gcc -Wall dht11_rdk_x5_gpio401.c -o dht11_rdk_x5_gpio401_server
-sudo python3 team_line_follower.py Assessment --pwm 600 --turn-pwm 540 --duration 120
+sudo python3 team_line_follower.py Assessment --pwm 600 --turn-pwm 540 --duration 360
 ```
 
 `team_*.py` 是小组的 Assessment 程序和遥测小窗。`line_follower.py` 和 `dht11_rdk_x5_gpio401.c` 请从课程资料获取。
