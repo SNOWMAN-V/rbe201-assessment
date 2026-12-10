@@ -142,7 +142,7 @@ class AssessmentTemperature(DHTPointCollector):
             result = self.records.get(str(number))
             return result.copy() if result else None
 
-    def finish_station(self, station, number, trigger_time, explanation):
+    def finish_station(self, station, number, trigger_time, explanation, *, reading_status="Sensor read failed"):
         with self.state_lock:
             request_id = str(number)
             attempt = self.records.get(request_id)
@@ -165,7 +165,7 @@ class AssessmentTemperature(DHTPointCollector):
             records[request_id] = row
             self._commit_locked(records)
             self.pending.pop(request_id, None)
-            self.reading_status = "Sensor read failed"
+            self.reading_status = reading_status
             return False
 
     def snapshot(self):
@@ -174,8 +174,19 @@ class AssessmentTemperature(DHTPointCollector):
             check = self.manual_check
             if self.fatal_error and check["status"] in MANUAL_CHECK_PENDING:
                 check = {**check, "status": "Sensor read failed"}
+            stations = {}
+            for request_id, record in self.records.items():
+                status = record["Status"]
+                if status not in ("success", "skipped"):
+                    continue
+                station = self.station_by_request[request_id]
+                result = {"station": station, "status": status}
+                if status == "success":
+                    result.update(self._reading(float(record["Temperature_°C"]), float(record["Humidity_%RH"]),
+                                                record["Result time"], station))
+                stations[station] = result
             return {"reading": self.latest, "status": self.reading_status, "saved": saved,
-                    "manual_check": check}
+                    "manual_check": check, "station_results": list(stations.values())}
 
     def _handle_result(self, line):
         parts = line.split("\t", 4)

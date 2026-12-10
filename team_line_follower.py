@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import line_follower as course
-from team_assessment_telemetry import TELEMETRY_PORT, open_telemetry
+from team_assessment_telemetry import STOP_ACTIONS, TELEMETRY_PORT, ControlRequests, open_telemetry
 from team_drive import wheel_channels
 from team_field_terminal import SCREEN_INTERVAL, FieldTerminal
 from team_measure import AssessmentTemperature, new_run_id
@@ -39,9 +39,11 @@ DEFAULT_RUN_SECONDS = 30.0
 MAX_RUN_SECONDS = 360.0
 SETTLE_SECONDS = 0.20
 STATION_SAMPLE_SECONDS = 10.0
+STATION_COOLDOWN_SECONDS = 2.0
 UNCERTAIN_FRAME_LIMIT = 3
 MARKER_CONFIRM_FRAMES = 3
-MARKER_PROBE_SECONDS = 0.40
+# Check for a detachment from the tape before treating all-black as a station.
+MARKER_PROBE_SECONDS = 0.30
 MARKER_CROSS_SECONDS = 0.50
 HEADING_TURN_SECONDS = 0.10
 TURN_PULSE_SECONDS = 0.14
@@ -155,6 +157,7 @@ class TrackingFrame(NamedTuple):
 class StraightTracker:
     def __init__(self, black_level, pwm):
         self.black = str(black_level)
+        self.full_black = self.black * 4
         self.pwm = max(1, round(pwm * FOLLOW_PWM_FRACTION))
         self.last_pattern = ""
         self.last_error = 0.0
@@ -164,6 +167,12 @@ class StraightTracker:
         return TrackingFrame(pattern, "", len(self.uncertain), "", reason, STOP_PWM, True)
 
     def sample(self, pattern):
+        if pattern == self.full_black and self.last_pattern:
+            # A transverse marker can be under the tracking bar for only one
+            # control frame at speed; report it at once so check_marker brakes
+            # on the tape instead of missing it or stopping far past it.
+            self.uncertain.clear()
+            return TrackingFrame(pattern, self.last_pattern, 0, "", "new_marker", STOP_PWM)
         error = weighted_error(pattern, self.black)
         if error is not None:
             self.last_pattern = pattern
@@ -218,6 +227,7 @@ class Assessment:
         self.stations = 0
         self.sample_after = 0.0
         self.sample_deadline = 0.0
+        self.next_station_after = 0.0
         self.sample_trigger_time = ""
         self.sample_number = None
         self.sample_attempts = 0
@@ -225,6 +235,8 @@ class Assessment:
         self.marker_clear_since = None
         self.marker_exit_until = 0.0
         self.marker_white_frames = 0
+        self.marker_during_cooldown = False
+        self.cross_without_alignment = False
         self.phase_until = 0.0
         self.heading_error = 0.0
         self.turn_targets = deque()
@@ -267,6 +279,8 @@ class Assessment:
 
     def finish(self, reason, now):
         self.brake()
+        if self.state == "Sampling":
+            self.next_station_after = time.monotonic() + STATION_COOLDOWN_SECONDS
         self.traced(now, f"stop_{reason}")
         self.state = "Idle"
         self.manual_action = None
@@ -376,6 +390,7 @@ class Assessment:
                 self.notice(f"Marker {self.stations}: crossing")
                 return
             self.state = "Checking marker"
+            self.marker_during_cooldown = now < self.next_station_after
             self.phase_until = now + MARKER_PROBE_SECONDS
             self.traced(now, "marker_candidate")
             self.notice("Checking marker ahead")
@@ -394,6 +409,18 @@ class Assessment:
                 self.tracker.sample(self.pattern)
             self.apply(wheel_channels(self.tracker.pwm, self.tracker.pwm))
             self.traced(now, "marker_probe")
+            return
+        if self.marker_during_cooldown:
+            self.stations += 1
+            self.temperature.finish_station(
+                self.stations, None, self.temperature.timestamp(),
+                f"Skipped within {STATION_COOLDOWN_SECONDS:g} seconds of the previous station.",
+                reading_status="Station skipped",
+            )
+            self.traced(now, "station_cooldown_skip")
+            self.begin_marker_exit(now, cross_without_alignment=True)
+            self.leave_marker(now)
+            self.notice(f"Station {self.stations} skipped (sampling cooldown)")
             return
         self.brake()
         self.stations += 1
@@ -425,6 +452,7 @@ class Assessment:
                 self.stations, self.sample_number, self.sample_trigger_time,
                 f"No successful reading within {STATION_SAMPLE_SECONDS:g} seconds.",
             )
+        self.next_station_after = time.monotonic() + STATION_COOLDOWN_SECONDS
         self.begin_alignment(now)
         if saved:
             self.notice(f"Station {self.stations} saved")
@@ -432,15 +460,16 @@ class Assessment:
             self.traced(now, "station_skipped")
             self.notice(f"Station {self.stations} skipped")
 
-    def begin_marker_exit(self, now):
+    def begin_marker_exit(self, now, *, cross_without_alignment=False):
         if not self.marker_exit_until:
             self.marker_exit_until = now + MARKER_CROSS_SECONDS
         self.marker_white_frames = 0
+        self.cross_without_alignment = cross_without_alignment
         self.state = "Leaving marker"
 
     def leave_marker(self, now):
         if len(set(self.pattern)) == 2:
-            if self.temperature is None:
+            if self.temperature is None or self.cross_without_alignment:
                 self.resume_following()
                 self.follow(now)
             else:
@@ -610,6 +639,15 @@ class Assessment:
             if commands is None:
                 self.finish("input_closed", now)
                 return
+            controls = self.telemetry.controls
+            for action in STOP_ACTIONS:
+                if [action] in commands:
+                    controls.interrupt(action)
+                    commands = []
+                    break
+            window_action = controls.take(allow_motion=not commands)
+            if window_action is not None:
+                commands = [[window_action]]
             for words in commands:
                 if not self.handle(words, time.monotonic()):
                     return
@@ -627,7 +665,7 @@ def run_assessment(sensor_order, black_level, pwm, duration, port, turn_pwm=None
     request_temperature_check = temperature.request_manual_check if temperature is not None else None
     controller = None
     try:
-        with open_telemetry(port, request_temperature_check) as telemetry, FieldTerminal() as terminal:
+        with open_telemetry(port, request_temperature_check, ControlRequests()) as telemetry, FieldTerminal() as terminal:
             try:
                 with assessment_hardware() as motor:
                     controller = Assessment(motor, terminal, telemetry, temperature, sensor_order, black_level, pwm,
